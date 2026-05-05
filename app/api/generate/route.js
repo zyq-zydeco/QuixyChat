@@ -1,6 +1,7 @@
 import OpenAI from "openai";
 import { detectImage } from "../../../lib/aliyun-vision";
 import { validateQueryRequest, getModelConfig, getSearchConfig } from "../../../lib/schemas";
+import { MemoryManager, TokenCounter } from "../../../lib/memory/manager";
 
 const SEARCH_TIMEOUT_MS = 8000;
 const PAGE_FETCH_TIMEOUT_MS = 12000;
@@ -1647,8 +1648,20 @@ export async function POST(req) {
         }
         
         const { messages, lang } = validation.data;
+        const userMemory = body.userMemory || '';
         const modelConfig = getModelConfig();
         const searchConfig = getSearchConfig();
+        
+        const memoryManager = new MemoryManager({
+            maxContextTokens: 6000,
+            maxMessages: 50,
+            compressionThreshold: 0.8,
+            compressionStrategy: 'smart'
+        });
+        
+        const tokenCounter = new TokenCounter();
+        const currentTokens = tokenCounter.countMessagesTokens(messages);
+        const memoryStats = memoryManager.getMemoryStats();
         
         const today = getTodayString();
         const trimmedMessages = trimMessages(messages);
@@ -1666,6 +1679,17 @@ export async function POST(req) {
         const taskMode = detectTaskMode(latestUserQuery);
 
         const likelyNeedsSearch = shouldSearch(latestUserQuery);
+        
+        memoryManager.initializeMemory(trimmedMessages);
+        const compressionStatus = memoryManager.checkAndCompress();
+        
+        let finalMessages = trimmedMessages;
+        if (compressionStatus.compressed) {
+            finalMessages = memoryManager.currentMemory?.messages || trimmedMessages;
+        }
+        
+        const userMemorySummary = userMemory;
+        
         const queryPlan = await classifyQueryIntent(client, lang, latestUserQuery);
 
         if (isStableKnowledgeQuery(latestUserQuery)) {
@@ -1870,26 +1894,48 @@ export async function POST(req) {
                 }
             }
 
-            const structuredData = normalizeStructuredData(extractedData);
+            // 尝试通用结构化数据抽取
+            const extractedData = await extractStructuredItems(
+                client,
+                lang,
+                latestUserQuery,
+                searchContext
+            );
 
-            if (structuredData) {
-                return Response.json({
-                    result: formatStructuredAnswer(lang, structuredData),
-                    sources: searchResults.map((item) => ({
-                        title: item.title,
-                        url: item.url,
-                        trusted: item.trusted,
-                    })),
-                    meta: {
-                        usedWebSearch,
-                        needSearch,
-                        structuredExtraction: true,
-                        answerStrategy,
-                        date: today,
-                    },
-                });
+            console.log("Structured extraction result:", JSON.stringify(extractedData, null, 2));
+
+            if (extractedData) {
+                const structuredData = normalizeStructuredData(extractedData);
+                console.log("Normalized structured data:", JSON.stringify(structuredData, null, 2));
+
+                if (structuredData) {
+                    const formattedAnswer = formatStructuredAnswer(lang, structuredData);
+                    console.log("Formatted answer:", formattedAnswer);
+                    
+                    return Response.json({
+                        result: formattedAnswer,
+                        sources: searchResults.map((item) => ({
+                            title: item.title,
+                            url: item.url,
+                            trusted: item.trusted,
+                        })),
+                        meta: {
+                            usedWebSearch,
+                            needSearch,
+                            structuredExtraction: true,
+                            answerStrategy,
+                            date: today,
+                        },
+                    });
+                } else {
+                    console.log("NormalizeStructuredData returned null, falling back to streaming");
+                }
+            } else {
+                console.log("ExtractStructuredItems returned null, falling back to streaming");
             }
         }
+
+        console.log("Proceeding to streaming response for query:", latestUserQuery);
 
         let systemPrompt;
 
@@ -1999,8 +2045,13 @@ Just produce the content directly.` + fileInfoPrompt;
         }
 
         else {
+            const memoryPrompt = userMemorySummary 
+                ? (lang === "zh" ? `\n\n🧠 用户记忆：${userMemorySummary}` : `\n\n🧠 User Memory: ${userMemorySummary}`)
+                : '';
+                
             systemPrompt = lang === "zh"
                 ? `你是 Quixy AI，一个专业、清晰、友好的 AI 助手。今天的日期是 ${today}。请默认用简体中文回答。
+${memoryPrompt}
 📸 视觉能力：你具备强大的图像识别能力，可以精准分析图片内容：
 - 人物识别：准确识别图片中的人物身份，包括面部特征、表情、穿着、姿态等
 - 物体识别：识别图片中的各种物体、场景、环境
@@ -2028,6 +2079,7 @@ Just produce the content directly.` + fileInfoPrompt;
 |---|---|
 | 内容 | 内容 |` + fileInfoPrompt
                 : `You are Quixy AI, a professional, clear, and friendly AI assistant. Today's date is ${today}. Please answer in English (US) by default.
+${memoryPrompt}
 📸 Vision capability: You have powerful image recognition abilities to accurately analyze image content:
 - Facial recognition: accurately identify people in images, including facial features, expressions, clothing, posture, etc.
 - Object recognition: identify various objects, scenes, environments in images
@@ -2069,7 +2121,7 @@ When using a table, always use valid Markdown table syntax.` + fileInfoPrompt;
         }
         
         // 处理历史消息，提取图片并构建多模态消息
-        for (const msg of trimmedMessages) {
+        for (const msg of finalMessages) {
             if (msg.role === "user") {
                 // 提取当前消息的文件信息
                 const msgFiles = [];
@@ -2107,31 +2159,48 @@ When using a table, always use valid Markdown table syntax.` + fileInfoPrompt;
         });
 
         const encoder = new TextEncoder();
+        let isControllerClosed = false;
         const stream = new ReadableStream({
             async start(controller) {
                 try {
                     for await (const chunk of completion) {
+                        if (isControllerClosed) break;
                         const content = chunk.choices[0]?.delta?.content || '';
-                        if (content) {
+                        if (content && !isControllerClosed) {
                             controller.enqueue(encoder.encode(`data: ${JSON.stringify({ content })}\n\n`));
                         }
                     }
-                    controller.enqueue(encoder.encode(`data: ${JSON.stringify({ done: true, sources: needSearch ? searchResults.map((item) => ({
-                        title: item.title,
-                        url: item.url,
-                        trusted: item.trusted,
-                    })) : [], meta: {
-                        usedWebSearch,
-                        needSearch,
-                        intent: queryPlan?.intent || "direct_answer",
-                        answerStrategy,
-                        date: today,
-                    }})}\n\n`));
+                    if (!isControllerClosed) {
+                        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ done: true, sources: needSearch ? searchResults.map((item) => ({
+                            title: item.title,
+                            url: item.url,
+                            trusted: item.trusted,
+                        })) : [], meta: {
+                            usedWebSearch,
+                            needSearch,
+                            intent: queryPlan?.intent || "direct_answer",
+                            answerStrategy,
+                            date: today,
+                        }})}\n\n`));
+                    }
                 } catch (error) {
-                    console.error("Stream error:", error);
-                    controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: error.message })}\n\n`));
+                    if (!isControllerClosed) {
+                        console.error("Stream error:", error);
+                        try {
+                            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: error.message })}\n\n`));
+                        } catch (e) {
+                            console.error("Failed to enqueue error message:", e);
+                        }
+                    }
                 } finally {
-                    controller.close();
+                    if (!isControllerClosed) {
+                        try {
+                            controller.close();
+                        } catch (e) {
+                            console.error("Failed to close controller:", e);
+                        }
+                        isControllerClosed = true;
+                    }
                 }
             },
         });
@@ -2146,9 +2215,20 @@ When using a table, always use valid Markdown table syntax.` + fileInfoPrompt;
     } catch (error) {
         console.error("API route error:", error);
 
+        let errorMessage = error.message || "Server error";
+        let statusCode = 500;
+
+        if (error.code === 'data_inspection_failed' || error.type === 'data_inspection_failed') {
+            errorMessage = "内容审核未通过，请稍后重试或尝试修改问题";
+            statusCode = 400;
+        } else if (error.message?.includes('invalid input syntax for type bigint')) {
+            errorMessage = "数据处理错误，请刷新页面后重试";
+            statusCode = 400;
+        }
+
         return Response.json(
-            { error: error.message || "Server error" },
-            { status: 500 }
+            { error: errorMessage },
+            { status: statusCode }
         );
     }
 }

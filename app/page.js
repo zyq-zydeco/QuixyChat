@@ -24,11 +24,15 @@ export default function Home() {
   const abortControllerRef = useRef(null);
   const [copiedIndex, setCopiedIndex] = useState(null);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [showDeleteMenu, setShowDeleteMenu] = useState(null);
   const isGuest = !user;
   const [plan, setPlan] = useState("free");
   const [subscription, setSubscription] = useState(null);
   const router = useRouter();
-  
+  const [userMemory, setUserMemory] = useState({});
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
+  const isLoadingSessions = useRef(false);
+
   // 待发送的文件列表
   const [pendingFiles, setPendingFiles] = useState([]);
   const MAX_FILES = 5;
@@ -96,7 +100,162 @@ export default function Home() {
 
     if (!firstUserMessage) return getDefaultTitle();
 
-    return firstUserMessage.slice(0, 20);
+    const maxLength = 25;
+    
+    const title = generateSmartTitle(firstUserMessage);
+    
+    if (title.length > maxLength) {
+      return title.slice(0, maxLength) + '...';
+    }
+    
+    return title;
+  };
+
+  const generateSmartTitle = (content) => {
+    if (!content || typeof content !== 'string') {
+      return getDefaultTitle();
+    }
+
+    const trimmedContent = content.trim();
+    
+    const patterns = [
+      { regex: /^(帮我|帮你|请帮我)\s*(写|创作|生成)(.*)$/, label: '写作任务' },
+      { regex: /^(如何|怎样|怎么)(.*)$/, label: '问题解答' },
+      { regex: /^(翻译|英译中|中译英|英文翻译)(.*)$/, label: '翻译任务' },
+      { regex: /^(代码|编程|写代码|实现)(.*)$/, label: '代码生成' },
+      { regex: /^(总结|概括|摘要)(.*)$/, label: '总结归纳' },
+      { regex: /^(分析|解析)(.*)$/, label: '分析解读' },
+      { regex: /^(修改|优化|改进)(.*)$/, label: '优化建议' },
+      { regex: /^(推荐|推荐一下)(.*)$/, label: '推荐建议' },
+      { regex: /^(评价|评论|点评)(.*)$/, label: '评价分析' },
+      { regex: /^(计划|规划|安排)(.*)$/, label: '计划制定' },
+      { regex: /^(设计|架构)(.*)$/, label: '设计方案' },
+      { regex: /^(报告|报告撰写)(.*)$/, label: '报告撰写' },
+      { regex: /^(简历|简历修改)(.*)$/, label: '简历优化' },
+      { regex: /^(论文|论文修改)(.*)$/, label: '论文修改' },
+      { regex: /^(聊天|闲聊|随便聊聊)(.*)$/, label: '闲聊对话' },
+      { regex: /^(F1|赛车|车手)(.*)$/, label: 'F1赛车讨论' },
+      { regex: /^(价格|行情|金价|股票)(.*)$/, label: '行情查询' },
+    ];
+
+    for (const { regex, label } of patterns) {
+      if (regex.test(trimmedContent)) {
+        return label;
+      }
+    }
+
+    const extractKeyword = (text) => {
+      const keywords = text.match(/(什么是|什么|谁是|谁|为什么|何时|哪里|哪个|哪种)/);
+      if (keywords) {
+        const match = text.match(/(什么是|什么|谁是|谁|为什么|何时|哪里|哪个|哪种)\s*([^，。！？\s]+)/);
+        if (match && match[2]) {
+          return match[2];
+        }
+      }
+      return null;
+    };
+
+    const keyword = extractKeyword(trimmedContent);
+    if (keyword) {
+      return `关于${keyword}`;
+    }
+
+    if (trimmedContent.length <= 25) {
+      return trimmedContent;
+    }
+
+    const sentences = trimmedContent.split(/[，。！？]/);
+    if (sentences.length > 0 && sentences[0].trim().length > 0) {
+      return sentences[0].trim();
+    }
+
+    return trimmedContent.slice(0, 25);
+  };
+
+  const extractUserPreferences = (messages) => {
+    const preferences = {};
+    
+    for (const msg of messages || []) {
+      const content = String(msg.content || '');
+      
+      const likesMatch = content.match(/我最喜欢的([^，。！？\n]+)/);
+      if (likesMatch) {
+        const key = 'favorite_' + likesMatch[1].trim();
+        preferences[key] = likesMatch[1].trim();
+      }
+      
+      const preferMatch = content.match(/我喜欢([^，。！？\n]+)/);
+      if (preferMatch) {
+        const key = 'like_' + preferMatch[1].trim().replace(/\s+/g, '_');
+        preferences[key] = preferMatch[1].trim();
+      }
+      
+      const nameMatch = content.match(/我叫([^，。！？\n]+)/);
+      if (nameMatch) {
+        preferences['name'] = nameMatch[1].trim();
+      }
+      
+      const jobMatch = content.match(/我是([^，。！？\n]+)(?:学生|工程师|医生|老师|设计师|程序员|开发|工作)/);
+      if (jobMatch) {
+        preferences['identity'] = jobMatch[1].trim();
+      }
+      
+      const locationMatch = content.match(/我在([^，。！？\n]+)(?:上学|工作|住|生活)/);
+      if (locationMatch) {
+        preferences['location'] = locationMatch[1].trim();
+      }
+    }
+    
+    return preferences;
+  };
+
+  const updateUserMemory = (newPreferences) => {
+    setUserMemory((prev) => {
+      const updated = { ...prev, ...newPreferences };
+      
+      if (user) {
+        localStorage.setItem(`quixy_user_memory_${user.id}`, JSON.stringify(updated));
+      }
+      
+      return updated;
+    });
+  };
+
+  const loadUserMemoryFromStorage = (userId) => {
+    try {
+      const stored = localStorage.getItem(`quixy_user_memory_${userId}`);
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        setUserMemory(parsed);
+        return parsed;
+      }
+    } catch (e) {
+      console.error("Failed to load user memory:", e);
+    }
+    return {};
+  };
+
+  const getUserMemorySummary = () => {
+    const entries = Object.entries(userMemory);
+    if (entries.length === 0) return '';
+    
+    const preferenceStrings = [];
+    for (const [key, value] of entries) {
+      if (key.startsWith('favorite_')) {
+        preferenceStrings.push(`最喜欢${value}`);
+      } else if (key.startsWith('like_')) {
+        preferenceStrings.push(`喜欢${value}`);
+      } else if (key === 'name') {
+        preferenceStrings.push(`名字是${value}`);
+      } else if (key === 'identity') {
+        preferenceStrings.push(`身份是${value}`);
+      } else if (key === 'location') {
+        preferenceStrings.push(`在${value}`);
+      }
+    }
+    
+    if (preferenceStrings.length === 0) return '';
+    return `用户信息：${preferenceStrings.join('；')}`;
   };
 
   const scrollToSource = (index) => {
@@ -150,20 +309,21 @@ export default function Home() {
   };
 
   const deleteSession = async (id) => {
-    // 只有当用户已登录且会话ID不是guest开头时，才调用数据库操作
-    if (user && typeof id === 'string' && !id.startsWith('guest')) {
-      await deleteCloudSession(id);
-    }
-
+    console.log(`[deleteSession] Starting delete for id: ${id}, type: ${typeof id}`);
+    setShowDeleteMenu(null);
+    
     setSessions((prev) => {
       const updated = prev.filter((s) => s.id !== id);
-
       if (id === currentId) {
         setCurrentId(updated.length > 0 ? updated[0].id : null);
       }
-
       return updated;
     });
+    
+    if (user && typeof id !== 'undefined' && id !== null) {
+      console.log(`[deleteSession] Calling deleteCloudSession with id: ${id}`);
+      await deleteCloudSession(id);
+    }
   };
 
   const handleStopGenerating = () => {
@@ -241,73 +401,6 @@ export default function Home() {
     const trimmedText = editingText.trim();
     if (!trimmedText || !currentSession) return;
 
-    if (!user) {
-      const nextMessages = currentSession.messages
-          .slice(0, index + 1)
-          .map((msg, i) =>
-              i === index
-                  ? {
-                    ...msg,
-                    content: trimmedText,
-                  }
-                  : msg
-          );
-
-      setEditingIndex(null);
-      setEditingText("");
-
-      setIsLoading(true);
-
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
-
-      updateSessionById(currentSession.id, nextMessages);
-
-      try {
-        const res = await fetch("/api/generate", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            messages: nextMessages,
-            lang,
-          }),
-          signal: controller.signal,
-        });
-
-        const data = await res.json();
-
-        const aiMessage = {
-          role: "assistant",
-          content: String(data.result || data.error || "No response"),
-          sources: data.sources || [],
-        };
-
-        const finalMessages = [...nextMessages, aiMessage];
-        updateSessionById(currentSession.id, finalMessages);
-      } catch (error) {
-        if (error.name === "AbortError") {
-          return;
-        }
-
-        const errorMessage = {
-          role: "assistant",
-          content: lang === "en" ? "Error occurred." : "发生错误。",
-        };
-
-        const finalMessages = [...nextMessages, errorMessage];
-        updateSessionById(currentSession.id, finalMessages);
-      } finally {
-        if (abortControllerRef.current === controller) {
-          abortControllerRef.current = null;
-        }
-        setIsLoading(false);
-      }
-
-      return;
-    }
-
     const nextMessages = currentSession.messages
         .slice(0, index + 1)
         .map((msg, i) =>
@@ -328,8 +421,11 @@ export default function Home() {
     abortControllerRef.current = controller;
 
     updateSessionById(currentSession.id, nextMessages);
-    await replaceCloudMessages(currentSession.id, nextMessages);
-    await updateCloudSession(currentSession.id, nextMessages);
+    
+    if (user) {
+      await replaceCloudMessages(currentSession.id, nextMessages);
+      await updateCloudSession(currentSession.id, nextMessages);
+    }
 
     try {
       const res = await fetch("/api/generate", {
@@ -344,18 +440,79 @@ export default function Home() {
         signal: controller.signal,
       });
 
-      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(`HTTP error! status: ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let aiMessageContent = "";
+      let sources = [];
+
+      const aiMessagePlaceholder = {
+        role: "assistant",
+        content: "",
+        sources: [],
+      };
+      let currentMessages = [...nextMessages, aiMessagePlaceholder];
+      updateSessionById(currentSession.id, currentMessages);
+
+      let isStreamDone = false;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        const chunk = decoder.decode(value, { stream: true });
+        const lines = chunk.split("\n");
+
+        for (const line of lines) {
+          const trimmedLine = line.trim();
+          if (trimmedLine.startsWith("data: ")) {
+            const dataStr = trimmedLine.slice(6);
+            if (dataStr === "[DONE]") {
+              isStreamDone = true;
+              break;
+            }
+
+            try {
+              const data = JSON.parse(dataStr);
+              if (data.content) {
+                aiMessageContent += data.content;
+                aiMessagePlaceholder.content = aiMessageContent;
+                updateSessionById(currentSession.id, [...nextMessages, aiMessagePlaceholder]);
+              }
+              if (data.done) {
+                sources = data.sources || [];
+                isStreamDone = true;
+              }
+              if (data.error) {
+                aiMessageContent = data.error;
+                aiMessagePlaceholder.content = aiMessageContent;
+                updateSessionById(currentSession.id, [...nextMessages, aiMessagePlaceholder]);
+                isStreamDone = true;
+              }
+            } catch (e) {
+              console.error("Error parsing stream data:", e);
+            }
+          }
+        }
+
+        if (isStreamDone) break;
+      }
 
       const aiMessage = {
         role: "assistant",
-        content: String(data.result || data.error || "No response"),
-        sources: data.sources || [],
+        content: aiMessageContent || (lang === "en" ? "No response" : "无响应"),
+        sources: sources,
       };
 
       const finalMessages = [...nextMessages, aiMessage];
       updateSessionById(currentSession.id, finalMessages);
-      await replaceCloudMessages(currentSession.id, finalMessages);
-      await updateCloudSession(currentSession.id, finalMessages);
+      
+      if (user) {
+        await replaceCloudMessages(currentSession.id, finalMessages);
+        await updateCloudSession(currentSession.id, finalMessages);
+      }
     } catch (error) {
       if (error.name === "AbortError") {
         return;
@@ -368,8 +525,11 @@ export default function Home() {
 
       const finalMessages = [...nextMessages, errorMessage];
       updateSessionById(currentSession.id, finalMessages);
-      await replaceCloudMessages(currentSession.id, finalMessages);
-      await updateCloudSession(currentSession.id, finalMessages);
+      
+      if (user) {
+        await replaceCloudMessages(currentSession.id, finalMessages);
+        await updateCloudSession(currentSession.id, finalMessages);
+      }
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
@@ -423,39 +583,37 @@ export default function Home() {
     return `${month}/${day} ${hours}:${minutes}:${seconds}`;
   };
 
-  const createNewChat = async () => {
-    const activeSession = sessions.find((s) => s.id === currentId);
-
-    if (activeSession && activeSession.messages.length === 0 && !input.trim()) {
-      return;
-    }
-
+  const createNewChat = () => {
     if (!user) {
       const newGuestSession = {
         id: `guest-${Date.now()}`,
-        title: lang === "en" ? "Guest Chat" : "游客对话",
+        title: lang === "en" ? "New Chat" : "新聊天",
         messages: [],
         updatedAt: new Date().toISOString(),
       };
-
       setSessions((prev) => [newGuestSession, ...prev]);
       setCurrentId(newGuestSession.id);
       return;
     }
 
-    const newSessionRow = await createCloudSession(getDefaultTitle());
-
-    if (!newSessionRow) return;
-
     const newSession = {
-      id: newSessionRow.id,
-      title: newSessionRow.title,
+      id: `temp-${Date.now()}`,
+      title: lang === "en" ? "New Chat" : "新聊天",
       messages: [],
-      updatedAt: newSessionRow.updated_at,
+      updatedAt: new Date().toISOString(),
     };
 
     setSessions((prev) => [newSession, ...prev]);
     setCurrentId(newSession.id);
+
+    createCloudSession(newSession.title).then((row) => {
+      if (row) {
+        setSessions((prev) =>
+          prev.map((s) => (s.id === newSession.id ? { ...s, id: row.id } : s))
+        );
+        setCurrentId(row.id);
+      }
+    });
   };
 
   useEffect(() => {
@@ -600,6 +758,7 @@ export default function Home() {
     }
 
     loadCloudSessions(user.id).catch(console.error);
+    loadUserMemoryFromStorage(user.id);
   }, [user, lang]);
 
   useEffect(() => {
@@ -615,65 +774,116 @@ export default function Home() {
     setEditingText("");
   }, [currentId]);
 
+  useEffect(() => {
+    const handleClickOutside = (event) => {
+      if (showDeleteMenu !== null) {
+        setShowDeleteMenu(null);
+      }
+    };
+
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+    };
+  }, [showDeleteMenu]);
+
   const loadCloudSessions = async (currentUserId) => {
-    const { data: sessionRows, error: sessionError } = await supabase
-        .from("chat_sessions")
-        .select("*")
-        .eq("user_id", currentUserId)
-        .order("updated_at", { ascending: false });
+    console.log(`[loadCloudSessions] Starting for user: ${currentUserId}`);
 
-    if (sessionError) {
-      console.error("Failed to load sessions:", sessionError.message);
+    if (!currentUserId) {
+      console.error("[loadCloudSessions] No userId provided, skipping");
       return;
     }
 
-    const { data: messageRows, error: messageError } = await supabase
-        .from("chat_messages")
-        .select("*")
-        .eq("user_id", currentUserId)
-        .order("session_id", { ascending: true })
-        .order("sort_order", { ascending: true })
-        .order("created_at", { ascending: true });
-
-    if (messageError) {
-      console.error("Failed to load messages:", messageError.message);
+    if (isLoadingSessions.current) {
+      console.log("[loadCloudSessions] Already loading, skipping");
       return;
     }
 
-    const messagesBySessionId = {};
+    isLoadingSessions.current = true;
 
-    for (const msg of messageRows || []) {
-      if (!messagesBySessionId[msg.session_id]) {
-        messagesBySessionId[msg.session_id] = [];
+    try {
+      const { data: sessionRows, error: sessionError } = await supabase
+          .from("chat_sessions")
+          .select("*")
+          .eq("user_id", currentUserId)
+          .order("updated_at", { ascending: false });
+
+      if (sessionError) {
+        console.error("[loadCloudSessions] Failed to load sessions:", sessionError.message);
+        return;
       }
 
-      messagesBySessionId[msg.session_id].push({
-        role: msg.role,
-        content: msg.content,
-        sources: msg.sources || [],
+      console.log(`[loadCloudSessions] Loaded ${sessionRows?.length || 0} sessions from database`);
+      if (sessionRows?.length > 0) {
+        console.log("[loadCloudSessions] Session IDs:", sessionRows.map(s => s.id));
+      }
+
+      const { data: messageRows, error: messageError } = await supabase
+          .from("chat_messages")
+          .select("*")
+          .eq("user_id", currentUserId)
+          .order("session_id", { ascending: true })
+          .order("sort_order", { ascending: true })
+          .order("created_at", { ascending: true });
+
+      if (messageError) {
+        console.error("[loadCloudSessions] Failed to load messages:", messageError.message);
+        return;
+      }
+
+      const messagesBySessionId = {};
+
+      for (const msg of messageRows || []) {
+        if (!messagesBySessionId[msg.session_id]) {
+          messagesBySessionId[msg.session_id] = [];
+        }
+
+        messagesBySessionId[msg.session_id].push({
+          role: msg.role,
+          content: msg.content,
+          sources: msg.sources || [],
+        });
+      }
+
+      const mergedSessions = (sessionRows || []).map((session) => ({
+        id: session.id,
+        title: session.title,
+        updatedAt: session.updated_at,
+        messages: messagesBySessionId[session.id] || [],
+      }));
+
+      console.log("[loadCloudSessions] Setting sessions in state:", mergedSessions.map(s => ({ id: s.id, title: s.title })));
+
+      setSessions(mergedSessions);
+
+      setTimeout(() => {
+        console.log("[loadCloudSessions] Verifying sessions state, count:", mergedSessions.length);
+      }, 100);
+
+      setSessionsLoaded(true);
+
+      setCurrentId((prevCurrentId) => {
+        if (mergedSessions.length === 0) {
+          console.log("[loadCloudSessions] No sessions, setting currentId to null");
+          return null;
+        }
+
+        const stillExists = mergedSessions.some(
+            (session) => session.id === prevCurrentId
+        );
+
+        const newCurrentId = stillExists ? prevCurrentId : mergedSessions[0].id;
+        console.log("[loadCloudSessions] Setting currentId:", newCurrentId, "(prev:", prevCurrentId, ")");
+        return newCurrentId;
       });
+
+      console.log("[loadCloudSessions] Complete - sessions count:", mergedSessions.length);
+    } catch (err) {
+      console.error("[loadCloudSessions] Unexpected error:", err);
+    } finally {
+      isLoadingSessions.current = false;
     }
-
-    const mergedSessions = (sessionRows || []).map((session) => ({
-      id: session.id,
-      title: session.title,
-      updatedAt: session.updated_at,
-      messages: messagesBySessionId[session.id] || [],
-    }));
-
-    setSessions(mergedSessions);
-
-    setCurrentId((prevCurrentId) => {
-      if (mergedSessions.length === 0) {
-        return null;
-      }
-
-      const stillExists = mergedSessions.some(
-          (session) => session.id === prevCurrentId
-      );
-
-      return stillExists ? prevCurrentId : mergedSessions[0].id;
-    });
   };
 
   const createCloudSession = async (title = getDefaultTitle()) => {
@@ -739,16 +949,79 @@ export default function Home() {
   };
 
   const deleteCloudSession = async (sessionId) => {
-    if (!user) return;
+    if (!user) {
+      console.error("Cannot delete session: user is not logged in");
+      return false;
+    }
 
-    const { error } = await supabase
-        .from("chat_sessions")
-        .delete()
-        .eq("id", sessionId)
-        .eq("user_id", user.id);
+    if (!user.id) {
+      console.error("Cannot delete session: user.id is undefined");
+      return false;
+    }
 
-    if (error) {
-      console.error("Failed to delete session:", error.message);
+    try {
+      console.log(`=== Deleting Session ===`);
+      console.log(`Session ID: ${sessionId}`);
+      console.log(`User ID: ${user.id}`);
+      console.log(`User object:`, JSON.stringify(user, null, 2));
+      
+      const { data: existingSession, error: fetchError } = await supabase
+          .from("chat_sessions")
+          .select("*")
+          .eq("id", sessionId)
+          .eq("user_id", user.id)
+          .single();
+
+      if (fetchError) {
+        console.error("Failed to find session before delete:", fetchError.message);
+      } else {
+        console.log("Found session to delete:", existingSession);
+      }
+      
+      const { error } = await supabase
+          .from("chat_sessions")
+          .delete()
+          .eq("id", sessionId)
+          .eq("user_id", user.id);
+
+      if (error) {
+        console.error("Failed to delete session from cloud:", error.message);
+        console.error("Full error object:", error);
+        return false;
+      }
+
+      console.log(`Session ${sessionId} deleted successfully from chat_sessions table`);
+
+      const { error: msgError, count: msgCount } = await supabase
+          .from("chat_messages")
+          .delete()
+          .eq("session_id", sessionId);
+
+      if (msgError) {
+        console.error("Failed to delete session messages from cloud:", msgError.message);
+      } else {
+        console.log(`Deleted ${msgCount || 0} messages for session ${sessionId}`);
+      }
+
+      const { data: verifyDelete, error: verifyError } = await supabase
+          .from("chat_sessions")
+          .select("id")
+          .eq("id", sessionId);
+      
+      if (verifyError) {
+        console.error("Failed to verify deletion:", verifyError.message);
+      } else if (verifyDelete && verifyDelete.length > 0) {
+        console.warn("WARNING: Session still exists after deletion!");
+        return false;
+      } else {
+        console.log("Verification: Session successfully deleted from database");
+      }
+
+      return true;
+    } catch (err) {
+      console.error("Exception deleting cloud session:", err);
+      console.error("Stack trace:", err.stack);
+      return false;
     }
   };
 
@@ -759,6 +1032,7 @@ export default function Home() {
               ? {
                 ...session,
                 messages: nextMessages,
+                title: buildSessionTitle(nextMessages),
                 updatedAt: new Date().toISOString(),
               }
               : session
@@ -837,6 +1111,7 @@ export default function Home() {
         body: JSON.stringify({
           messages: baseMessages,
           lang,
+          userMemory: getUserMemorySummary(),
         }),
         signal: controller.signal,
       });
@@ -1130,7 +1405,13 @@ export default function Home() {
     let targetSessionId = currentId;
     let baseMessages = [];
 
-    // 如果当前会话是游客会话，为登录用户创建一个新的会话
+    // 如果没有登录，使用游客模式
+    if (!user) {
+      await handleGuestGenerateWithFiles();
+      return;
+    }
+
+    // 如果当前没有会话或者当前会话是游客会话，为登录用户创建一个新的会话
     if (!currentSession || (typeof currentId === 'string' && currentId.startsWith('guest'))) {
       const newSessionRow = await createCloudSession(
           trimmedInput.slice(0, 20) || pendingFiles[0]?.name || getDefaultTitle()
@@ -1177,6 +1458,7 @@ export default function Home() {
         body: JSON.stringify({
           messages: baseMessages,
           lang,
+          userMemory: getUserMemorySummary(),
         }),
         signal: controller.signal,
       });
@@ -1255,6 +1537,11 @@ export default function Home() {
 
       const finalMessages = [...baseMessages, aiMessage];
       updateSessionById(targetSessionId, finalMessages);
+      
+      const newPreferences = extractUserPreferences(finalMessages);
+      if (Object.keys(newPreferences).length > 0) {
+        updateUserMemory(newPreferences);
+      }
       // 只有当用户已登录且会话ID不是guest开头时，才调用数据库操作
       if (user && typeof targetSessionId === 'string' && !targetSessionId.startsWith('guest')) {
         await insertCloudMessage(
@@ -1585,7 +1872,7 @@ ${248 + streamText.length + 125}
             <div className="flex-1 min-h-0 p-4 overflow-y-auto">
               <button
                   onClick={createNewChat}
-                  className="mb-4 w-full bg-green-500 text-white py-2 rounded hover:bg-green-600 transition"
+                  className="mb-4 w-full bg-green-500 text-white py-2 rounded hover:bg-green-600 transition cursor-pointer"
               >
                 {lang === "en" ? "New Chat" : "新建聊天"}
               </button>
@@ -1606,37 +1893,38 @@ ${248 + streamText.length + 125}
               </div>
 
               <div className="space-y-2">
-                {sessions.map((session) => (
+                {sessions.length === 0 && (
+                  <div className="text-center text-gray-400 py-4">
+                    {lang === "en" ? "No chats yet" : "暂无对话记录"}
+                  </div>
+                )}
+                {sessions.length > 0 && sessions.map((session) => (
+                  <div
+                      key={session.id}
+                      className={"p-3 rounded border transition flex items-start gap-2 overflow-hidden relative " + (session.id === currentId ? "bg-blue-100 border-blue-300" : "bg-gray-50 hover:bg-gray-100 border-gray-200")}
+                  >
                     <div
-                        key={session.id}
-                        className={`p-3 rounded border transition flex items-start gap-2 overflow-hidden ${
-                            session.id === currentId
-                                ? "bg-blue-100 border-blue-300"
-                                : "bg-gray-50 hover:bg-gray-100 border-gray-200"
-                        }`}
+                        onClick={() => setCurrentId(session.id)}
+                        className="cursor-pointer flex-1 min-w-0"
                     >
-                      <div
-                          onClick={() => setCurrentId(session.id)}
-                          className="cursor-pointer flex-1 min-w-0"
-                      >
-                        <div className="font-medium truncate pr-1">
-                          {session.title || (lang === "en" ? "Untitled Chat" : "未命名聊天")}
-                        </div>
-                        <div className="text-sm text-gray-500 mt-1">
-                          {formatDateTime(session.updatedAt)}
-                        </div>
+                      <div className="font-medium truncate pr-1">
+                        {session.title || (lang === "en" ? "Untitled Chat" : "未命名聊天")}
                       </div>
-
-                      <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            deleteSession(session.id).catch(console.error);
-                          }}
-                          className="ml-2 shrink-0 text-red-500 hover:text-red-700 text-sm"
-                      >
-                        ✕
-                      </button>
+                      <div className="text-sm text-gray-500 mt-1">
+                        {formatDateTime(session.updatedAt)}
+                      </div>
                     </div>
+
+                    <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteSession(session.id);
+                        }}
+                        className="ml-2 shrink-0 text-red-500 hover:text-red-700 text-sm px-2 py-1 rounded hover:bg-red-50 cursor-pointer"
+                    >
+                      {lang === "en" ? "Delete" : "删除"}
+                    </button>
+                  </div>
                 ))}
               </div>
             </div>
